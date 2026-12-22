@@ -27,22 +27,19 @@ class DailyGrade(StrEnum):
     B = "B"
     C = "C"
     AFK = "AFK"
+    PAUSED = "Paused"
 
 
 @dataclass(frozen=True)
 class ClassConfig:
     default_modifier: float
-    min_modifier: float
-    max_modifier: float
     description: str
 
 
 @dataclass(frozen=True)
 class GradeConfig:
-    calorie_weight: float = 0.45
-    protein_weight: float = 0.35
-    secondary_macro_weight: float = 0.10
-    completeness_weight: float = 0.10
+    calorie_weight: float = 0.60
+    protein_weight: float = 0.40
     thresholds: dict[DailyGrade, float] = field(
         default_factory=lambda: {
             DailyGrade.S: 90,
@@ -51,13 +48,6 @@ class GradeConfig:
             DailyGrade.C: 1,
         }
     )
-    calorie_full_score_min_ratio: float = 0.90
-    calorie_full_score_max_ratio: float = 1.10
-    extreme_under_eating_ratio: float = 0.60
-    extreme_under_eating_max_calorie_score: float = 55
-    meaningful_log_min_calories: int = 100
-    complete_day_min_food_logs: int = 1
-    complete_day_min_calorie_ratio: float = 0.25
 
 
 @dataclass(frozen=True)
@@ -69,6 +59,7 @@ class GameConfig:
             DailyGrade.B: 45,
             DailyGrade.C: 20,
             DailyGrade.AFK: 0,
+            DailyGrade.PAUSED: 0,
         }
     )
     first_food_xp: int = 5
@@ -94,21 +85,15 @@ class GameConfig:
     classes: dict[FitnessClass, ClassConfig] = field(
         default_factory=lambda: {
             FitnessClass.ASSASSIN: ClassConfig(
-                default_modifier=-0.20,
-                min_modifier=-0.25,
-                max_modifier=-0.10,
+                default_modifier=-0.15,
                 description="Fat loss while maintaining muscle and performance.",
             ),
             FitnessClass.FIGHTER: ClassConfig(
                 default_modifier=0.0,
-                min_modifier=-0.05,
-                max_modifier=0.05,
                 description="Maintenance, recomposition, or very slow lean gain.",
             ),
             FitnessClass.TANK: ClassConfig(
-                default_modifier=0.10,
-                min_modifier=0.05,
-                max_modifier=0.15,
+                default_modifier=0.15,
                 description="Intentional muscle and weight gain.",
             ),
         }
@@ -118,8 +103,8 @@ class GameConfig:
     apex_rank_thresholds: dict[str, int] = field(
         default_factory=lambda: {
             "Master": 2800,
-            "Grandmaster": 3300,
-            "Challenger": 3900,
+            "Grandmaster": 2900,
+            "Challenger": 3000,
         }
     )
 

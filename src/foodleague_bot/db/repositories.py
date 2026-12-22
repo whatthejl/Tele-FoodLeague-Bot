@@ -103,21 +103,13 @@ class Repository:
             self.connection.execute(
                 """
                 SELECT * FROM seasons
-                WHERE active = 1 AND starts_at_utc <= ? AND ends_at_utc >= ?
+                WHERE active = 1 AND starts_at_utc <= ? AND ends_at_utc > ?
                 ORDER BY starts_at_utc DESC
                 LIMIT 1
                 """,
                 (timestamp, timestamp),
             ).fetchone()
         )
-
-    def get_or_create_default_season(self, now: datetime) -> dict[str, Any]:
-        existing = self.get_active_season(now)
-        if existing is not None:
-            return existing
-        start = datetime(now.year, now.month, now.day, tzinfo=UTC)
-        end = start.replace(year=start.year + 1)
-        return self.create_season("Season 1", start, end, True, now)
 
     def get_season(self, season_id: int) -> dict[str, Any] | None:
         return row_to_dict(
@@ -532,7 +524,9 @@ class Repository:
         assert row is not None
         return int(row["total"])
 
-    def xp_total_for_day_event(self, user_id: int, season_id: int, local_day: date, event: str) -> int:
+    def xp_total_for_day_event(
+        self, user_id: int, season_id: int, local_day: date, event: str
+    ) -> int:
         row = self.connection.execute(
             """
             SELECT COALESCE(SUM(xp_amount), 0) AS total
@@ -544,7 +538,9 @@ class Repository:
         assert row is not None
         return int(row["total"])
 
-    def get_daily_match(self, user_id: int, season_id: int, local_day: date) -> dict[str, Any] | None:
+    def get_daily_match(
+        self, user_id: int, season_id: int, local_day: date
+    ) -> dict[str, Any] | None:
         return row_to_dict(
             self.connection.execute(
                 """

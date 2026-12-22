@@ -4,7 +4,7 @@ $repoRoot = Split-Path -Parent $PSScriptRoot
 Set-Location $repoRoot
 
 if (-not (Test-Path -LiteralPath ".env")) {
-    throw "Missing .env. Copy .env.example to .env and fill TELEGRAM_BOT_TOKEN and GEMINI_API_KEY."
+    throw "Missing .env. Copy .env.example to .env and fill TELEGRAM_BOT_TOKEN and the Telegram ID lists."
 }
 
 if (-not (Test-Path -LiteralPath ".venv")) {
