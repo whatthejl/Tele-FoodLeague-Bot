@@ -247,3 +247,38 @@ CREATE TABLE IF NOT EXISTS admin_audit_logs (
     after_json TEXT NOT NULL DEFAULT '{}',
     created_at_utc TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS rules (
+ season_id INTEGER PRIMARY KEY REFERENCES seasons(id), version TEXT NOT NULL, settings TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS progress (
+ user_id INTEGER REFERENCES users(id), season_id INTEGER REFERENCES seasons(id),
+ local_date TEXT, shields INTEGER, spent INTEGER, afk INTEGER, completed INTEGER,
+ lifetime_streak INTEGER, PRIMARY KEY(user_id,season_id,local_date)
+);
+CREATE TABLE IF NOT EXISTS targets (
+ user_id INTEGER REFERENCES users(id), season_id INTEGER REFERENCES seasons(id),
+ effective TEXT, calories INTEGER, protein INTEGER, weight REAL, source TEXT,
+ PRIMARY KEY(user_id, season_id, effective)
+);
+CREATE TABLE IF NOT EXISTS pauses (
+ id INTEGER PRIMARY KEY, user_id INTEGER REFERENCES users(id),
+ start TEXT, finish TEXT, status TEXT DEFAULT 'pending'
+);
+CREATE TABLE IF NOT EXISTS archives (
+ season_id INTEGER PRIMARY KEY REFERENCES seasons(id), results TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS notices (
+ id INTEGER PRIMARY KEY, recipient INTEGER, body TEXT, sent INTEGER DEFAULT 0,
+ attempts INTEGER DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS measurements (
+ user_id INTEGER REFERENCES users(id), local_date TEXT, body_fat REAL, muscle_kg REAL,
+ PRIMARY KEY(user_id, local_date)
+);
+PRAGMA user_version=1;
+
+CREATE TABLE IF NOT EXISTS next_builds (
+ user_id INTEGER PRIMARY KEY REFERENCES users(id),
+ season_id INTEGER REFERENCES seasons(id), build TEXT NOT NULL
+);

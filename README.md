@@ -1,131 +1,58 @@
 # Tele FoodLeague Bot
 
-A private Telegram fitness game where each calendar day is a match: log food, complete activities, receive a Daily Grade, earn XP, convert XP to LP, climb the seasonal Rank ladder, and preserve a streak.
+A private Telegram fitness league with daily matches and three-month seasons. Read the [game manual](docs/GAME_MANUAL.md) and [quick start](docs/QUICK_START.md).
 
-## Current Repository State
+## Run one bot instance
 
-The local repository and GitHub remote were empty when this foundation was created. There were no reusable source components, migrations, tests, or deployment conventions to preserve.
-
-## Architecture
-
-The first vertical slice is a Python backend with a thin Telegram adapter:
-
-- `foodleague_bot.config`: centralized game economy, class ranges, grade thresholds, ranks, and runtime settings.
-- `foodleague_bot.db`: SQLite schema and repository helpers. The schema is normalized and can be moved to Postgres later without changing game services.
-- `foodleague_bot.services`: deterministic business logic for builds, nutrition grading, rewards, ranks, and daily finalization.
-- `foodleague_bot.telegram`: Telegram command/photo handlers. Handlers call services; they do not decide XP or LP.
-- `tests`: focused tests for reward idempotency, XP to LP, streaks, season locks, and persistence rules.
-
-AI/vision is represented by service interfaces and safe stubs in V1. Model output is structured and never directly mutates XP or LP.
-
-## Minimum Schema
-
-Implemented tables:
-
-- `users`
-- `player_profiles`
-- `seasons`
-- `season_enrollments`
-- `food_logs`
-- `weight_logs`
-- `gym_checkins`
-- `step_checkins`
-- `daily_matches`
-- `xp_transactions`
-- `lp_transactions`
-- `achievements`
-- `user_achievements`
-- `class_mastery`
-- `rank_history`
-- `admin_audit_logs`
-
-Important constraints include one `daily_match` per user/date/season, unique ledger idempotency keys, one enrollment per user/season, unique Telegram message references where available, and indexed local-date queries for daily calculations.
-
-## First Vertical Slice
-
-The implemented foundation supports:
-
-1. Telegram user creation.
-2. Active season creation/lookup.
-3. Class and Build enrollment with locked-season protection.
-4. Manual food logging, plus photo ingestion through a structured estimate stub.
-5. `/today` style nutrition totals and projected Daily Grade.
-6. Idempotent Daily Match finalization.
-7. XP ledger events, Lifetime XP, XP to LP conversion, streak bonus, AFK penalties.
-8. Rank display from seasonal LP.
-
-## Ambiguities To Resolve Later
-
-- Whether V1 requires one or two food logs for a complete day. This build uses one meaningful log plus a minimum calorie proportion, both configurable, to keep the first vertical slice usable.
-- Exact BMR/TDEE methodology. V1 uses Mifflin-St Jeor with stored formula version.
-- Whether finalization targets the previous day automatically or allows manual same-day finalization during testing.
-- AI provider choice for food photos, step screenshots, and gym validation.
-- Production database target. SQLite is used now; the repository layer is intentionally narrow.
-
-## Local Setup
+Use Python 3.11+ and a persistent local disk. On Windows, from the repository root in PowerShell, run the following commands.
 
 ```powershell
 python -m venv .venv
 .venv\Scripts\Activate.ps1
-python -m pip install -e ".[dev,bot]"
+python -m pip install -e ".[dev]"
 Copy-Item .env.example .env
 ```
 
-Set `TELEGRAM_BOT_TOKEN` and `GEMINI_API_KEY` in `.env`, then run:
+Set `TELEGRAM_BOT_TOKEN` in the local .env file. Keep the file private. Set `ADMIN_TELEGRAM_IDS` and `PLAYER_TELEGRAM_IDS` to comma-separated numeric Telegram user IDs before inviting anyone. Admins also have player access. **Leaving both lists empty accepts all private chats.** Group chats are ignored. Keep `COMMUNITY_TIMEZONE=Asia/Singapore` for the official rules.
 
-```powershell
-foodleague-bot
-```
+Run `foodleague-bot` or use `.\scripts\run_bot.ps1` for the Windows restart loop. To launch at login use `.\scripts\install_startup_task.ps1`. Remove with `.\scripts\uninstall_startup_task.ps1`. Keep the machine awake and online. Use one polling process per token and database.
 
-Run tests:
+Leave `GEMINI_API_KEY` empty to play without an external AI provider. Manual meals, numeric photo captions, gym media and dated manual step screenshots work without it. If configured, the existing vision provider can receive meal images and step screenshots for estimation. Inform players before enabling it. Keep gym photos marked with the gym caption.
 
-```powershell
-python -m pytest
-```
+## Player commands
 
-## Gemini AI Setup
+| Action | How |
+|---|---|
+| Join | /start then /build. Follow the prompts, review calories and protein, optionally enter a different protein target, and confirm. /cancel exits a prompt. |
+| Next season | /nextbuild saves or replaces a build for automatic enrollment at the next boundary. Otherwise rejoin with /build. |
+| Meals | /food 850 48 95 28 for kcal, protein, carbs and fat in grams. The last two are optional. For a photo use the same numbers as a caption, edit by typing replacement numbers, and confirm. |
+| Corrections | /meals lists today's IDs. /edit 12 500 35 40 20 or /delete 12 updates meal 12. Removing the last meal reverses its food XP. |
+| Gym | Send a photo captioned gym, a round video, or use /gym followed by a photo. |
+| Steps | Attach the screenshot with caption `steps YYYY-MM-DD 10500` using today's date and your actual count. Only the highest tier pays. Evidence is self-reported. |
+| Measurements | /weight 75.3 records or corrects today's kg. /composition 18 32 records optional body fat percent and muscle kg. /trends shows rolling means and changes. |
+| Review | /recalibrate once per calendar month after enrollment month. Uses mean weight from at least three readings within 14 days. Keeps modifier and protein unchanged. |
+| Scores | /today /profile /rank /history /achievements /season /leaderboard /weekly |
+| Records | /honours for the last season or /honours 1 for a season ID. /podiums lists completed weeks or accepts a season ID. |
+| Pause | /pause YYYY-MM-DD YYYY-MM-DD requests an inclusive date range. Keep playing until approved. |
 
-Food and step screenshot vision uses Gemini when `GEMINI_API_KEY` is present. Without it, the bot falls back to caption parsing for development.
+## League operations
 
-1. Get a Gemini API key from [Google AI Studio](https://aistudio.google.com/).
-2. Copy `.env.example` to `.env`.
-3. Fill:
+The first season starts on the local date of first registration or league lookup. The scheduler closes all enrolled players' days at midnight, catches up in chronological order after downtime and archives final and peak ranks, class history, weekly podiums and honours. Dates are half-open internally. Missing days before enrollment do not count. Only the latest missed daily result is queued on catch-up. The notification queue retries failed deliveries up to five times. A restart during delivery can repeat a message. Match rewards remain idempotent.
 
-```powershell
-TELEGRAM_BOT_TOKEN=your_telegram_bot_token
-GEMINI_API_KEY=your_gemini_api_key
-GEMINI_MODEL=gemini-3.6-flash
-```
+The 1.1 rules snapshot includes grade weights, XP, streak tiers, penalties and normalized apex thresholds. Grades use linear interpolation and an S component minimum. Any positive-calorie confirmed entry qualifies. First Blood is a permanent unlock. Streak achievements use lifetime streaks. Most Improved uses the difference in final LP for players in both consecutive seasons. Weekly rankings are within a season and use earned LP after the zero floor.
 
-Gemini returns structured JSON estimates. The bot stores the estimate and confidence, then deterministic application logic decides XP/LP. AI output never directly mutates the reward ledger.
+Admins use /admin to see players and requests. Actions require a reason. /audit shows the latest 20 actions.
 
-## Running On This PC 24/7
+- /approve 3 travel or /deny 3 expired handles pause request 3. Approval starts no earlier than today. If already logged, request tomorrow instead.
+- /target 123456 2100 140 approved adjustment schedules calorie and protein targets for the next day in this season.
+- /correct 123456 12 500 35 40 20 portion typo corrects an existing settled meal in the current season. Use the Telegram user ID and the meal ID from /history. The transaction rebuilds affected matches and rank history using dated targets. Archived seasons stay closed.
 
-Quick foreground run:
+## Storage and recovery
 
-```powershell
-.\scripts\run_bot.ps1
-```
+SQLite defaults to `data/foodleague.sqlite3`. Treat the database and backups as sensitive. They include measurements, Telegram identifiers, file references and admin records. Restrict host access. The worker retains 14 daily local SQLite snapshots under the database's backups directory. Maintain an independent off-host copy. Stop the bot before restoring a snapshot, preserve the current database separately, copy the chosen snapshot to the configured path, and restart. Check logs and /history after recovery.
 
-This script creates `.venv` if needed, installs dependencies, starts the bot, and restarts it after crashes.
+On first upgrade from the original schema a separate .pre-v11.sqlite3 snapshot is saved. Migration preserves previously finalized scores and existing season dates, including any original year-long season. It seeds progress from those records without retroactive shields. New seasons use three calendar months. Check a copy before upgrading an existing league. For a fresh competition choose a new DATABASE_URL and retain the original file.
 
-Optional start-at-login Scheduled Task:
+## Verification
 
-```powershell
-.\scripts\install_startup_task.ps1
-Start-ScheduledTask -TaskName "Tele FoodLeague Bot"
-```
-
-Uninstall the startup task:
-
-```powershell
-.\scripts\uninstall_startup_task.ps1
-```
-
-For a reliable PC host:
-
-- Keep the PC signed in or configure the scheduled task under the account you use.
-- Disable sleep: Windows Settings > System > Power > Screen and sleep.
-- Keep internet stable.
-- Do not commit `.env`.
-- Back up `data/foodleague.sqlite3` regularly.
+Run `python -m pytest -q` and `python -m ruff check src tests`. Tests use temporary SQLite databases and simulated Telegram interactions. For a live smoke test, use a separate token and database, enroll two test accounts, log a meal and gym photo, check /today, then verify /history and /leaderboard after midnight. Confirm the backup can be opened and restarted independently before the official season.

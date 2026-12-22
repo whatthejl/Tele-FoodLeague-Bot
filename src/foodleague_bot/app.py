@@ -37,6 +37,7 @@ def main() -> None:
         level=getattr(logging, settings.log_level.upper(), logging.INFO),
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
     )
+    logging.getLogger("httpx").setLevel(logging.WARNING)
     if not settings.telegram_bot_token:
         raise SystemExit("TELEGRAM_BOT_TOKEN is required to run the Telegram bot.")
     service = build_service(settings)
@@ -48,6 +49,10 @@ def main() -> None:
         settings.telegram_bot_token,
         food_vision=build_food_vision_service(settings.gemini_api_key, settings.gemini_model),
         step_vision=build_step_vision_service(settings.gemini_api_key, settings.gemini_model),
+        admins=settings.admin_telegram_ids,
+        players=frozenset(
+            int(value) for value in os.getenv("PLAYER_TELEGRAM_IDS", "").split(",") if value.strip()
+        ),
     )
 
 

@@ -1,7 +1,8 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+import json
+from dataclasses import asdict, dataclass, replace
+from datetime import date, datetime
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -9,9 +10,12 @@ from foodleague_bot.config import DailyGrade, FitnessClass, GameConfig
 from foodleague_bot.db.database import Database
 from foodleague_bot.db.repositories import Repository, utc_iso
 from foodleague_bot.services.builds import BuildCalculator
-from foodleague_bot.services.nutrition import NutritionGradeService, NutritionTotals
+from foodleague_bot.services.nutrition import NutritionGradeService
 from foodleague_bot.services.ranks import RankResult, RankService
 from foodleague_bot.timeutils import local_date_from_utc, utc_now
+
+from . import seasons, settlement
+from .league import award
 
 
 @dataclass(frozen=True)
@@ -25,6 +29,11 @@ class TodaySummary:
     xp_so_far: int
     rank: RankResult
     season_lp: int
+    pending_lp: int
+    activities: dict
+    steps: int
+    streak: int
+    shields: int
 
 
 @dataclass(frozen=True)
@@ -53,6 +62,12 @@ class FoodLeagueService:
         self.nutrition = NutritionGradeService(self.game_config)
         self.ranks = RankService(self.game_config)
 
+    def season(self, repo, now):
+        return seasons.current(repo, now, self.community_timezone, self.game_config)
+
+    def settle(self, now=None):
+        settlement.settle(self, now or utc_now())
+
     def register_user(
         self,
         telegram_user_id: int,
@@ -64,7 +79,7 @@ class FoodLeagueService:
         now = now or utc_now()
         with self.database.transaction() as connection:
             repo = Repository(connection)
-            season = repo.get_or_create_default_season(now)
+            season = self.season(repo, now)
             user = repo.upsert_user(
                 telegram_user_id=telegram_user_id,
                 username=username,
@@ -86,6 +101,8 @@ class FoodLeagueService:
         activity_level: str,
         now: datetime | None = None,
         admin_override: bool = False,
+        protein_target: int | None = None,
+        next_season: bool = False,
     ) -> dict[str, Any]:
         now = now or utc_now()
         modifier = None
@@ -102,14 +119,38 @@ class FoodLeagueService:
         )
         with self.database.transaction() as connection:
             repo = Repository(connection)
-            season = repo.get_or_create_default_season(now)
+            season = self.season(repo, now)
             user = self._get_user_by_telegram_id(repo, telegram_user_id)
+            if protein_target is not None:
+                if not 0 < protein_target <= 1000:
+                    raise ValueError("Invalid protein target")
+                build = replace(
+                    build, protein_target=protein_target, protein_formula_version="personal"
+                )
+            if next_season:
+                connection.execute(
+                    "INSERT OR REPLACE INTO next_builds VALUES(?,?,?)",
+                    (user["id"], season["id"], json.dumps(asdict(build))),
+                )
+                return {"user": user, "season": season, "build": build}
             enrollment = repo.save_build(
                 user_id=user["id"],
                 season=season,
                 build=build,
                 now=now,
                 admin_override=admin_override,
+            )
+            connection.execute(
+                "INSERT OR REPLACE INTO targets VALUES(?,?,?,?,?,?,?)",
+                (
+                    user["id"],
+                    season["id"],
+                    str(now.astimezone(self.community_timezone).date()),
+                    build.calorie_target,
+                    build.protein_target,
+                    weight_kg,
+                    "build",
+                ),
             )
             return {"user": user, "season": season, "enrollment": enrollment}
 
@@ -130,7 +171,8 @@ class FoodLeagueService:
         local_day = local_date_from_utc(logged_at_utc, self.community_timezone)
         with self.database.transaction() as connection:
             repo = Repository(connection)
-            user, season, _enrollment = self._active_context(repo, telegram_user_id, logged_at_utc)
+            user, season, _enrollment = self._open_context(repo, telegram_user_id, logged_at_utc)
+            validate_food(calories, protein_g, carbs_g, fat_g)
             food = repo.create_food_log(
                 user_id=user["id"],
                 season_id=season["id"],
@@ -146,13 +188,18 @@ class FoodLeagueService:
                 confidence=confidence,
             )
             xp_transaction = None
-            if calories >= self.game_config.grade.meaningful_log_min_calories:
+            if food["local_date"] != str(local_day) or food["deleted"]:
+                raise ValueError("This submission has already been processed.")
+            if not repo.xp_total_for_day_event(
+                user["id"], season["id"], local_day, "FIRST_FOOD_LOG"
+            ):
+                award(connection, user["id"], season["id"], "First Blood", utc_iso(logged_at_utc))
                 xp_transaction = repo.insert_xp_transaction(
                     user_id=user["id"],
                     season_id=season["id"],
                     local_day=local_day,
                     event_type="FIRST_FOOD_LOG",
-                    xp_amount=self.game_config.first_food_xp,
+                    xp_amount=season["config"].first_food_xp,
                     idempotency_key=f"first-food:{user['id']}:{season['id']}:{local_day.isoformat()}",
                     now=logged_at_utc,
                     related_table="food_logs",
@@ -172,7 +219,9 @@ class FoodLeagueService:
         local_day = local_date_from_utc(logged_at_utc, self.community_timezone)
         with self.database.transaction() as connection:
             repo = Repository(connection)
-            user, season, _enrollment = self._active_context(repo, telegram_user_id, logged_at_utc)
+            user, season, _enrollment = self._open_context(repo, telegram_user_id, logged_at_utc)
+            if not 0 < weight_kg <= 700:
+                raise ValueError("Invalid weight")
             weight = repo.create_or_update_weight(
                 user["id"], season["id"], local_day, logged_at_utc, weight_kg, telegram_message_id
             )
@@ -181,7 +230,7 @@ class FoodLeagueService:
                 season["id"],
                 local_day,
                 "WEIGHT_CHECKIN",
-                self.game_config.weight_xp,
+                season["config"].weight_xp,
                 f"weight:{user['id']}:{season['id']}:{local_day.isoformat()}",
                 logged_at_utc,
                 related_table="weight_logs",
@@ -203,7 +252,9 @@ class FoodLeagueService:
         local_day = local_date_from_utc(checked_in_at_utc, self.community_timezone)
         with self.database.transaction() as connection:
             repo = Repository(connection)
-            user, season, _enrollment = self._active_context(repo, telegram_user_id, checked_in_at_utc)
+            user, season, _enrollment = self._open_context(
+                repo, telegram_user_id, checked_in_at_utc
+            )
             gym = repo.create_gym_checkin(
                 user_id=user["id"],
                 season_id=season["id"],
@@ -214,12 +265,14 @@ class FoodLeagueService:
                 verification_result=verification_result,
                 confidence=confidence,
             )
+            if gym["local_date"] != str(local_day):
+                raise ValueError("This photo was already recorded.")
             xp = repo.insert_xp_transaction(
                 user["id"],
                 season["id"],
                 local_day,
                 "GYM_CHECKIN",
-                self.game_config.gym_xp,
+                season["config"].gym_xp,
                 f"gym:{user['id']}:{season['id']}:{local_day.isoformat()}",
                 checked_in_at_utc,
                 related_table="gym_checkins",
@@ -241,10 +294,17 @@ class FoodLeagueService:
     ) -> dict[str, Any]:
         checked_in_at_utc = checked_in_at_utc or utc_now()
         local_day = local_date_from_utc(checked_in_at_utc, self.community_timezone)
-        tier_xp = self._step_tier_xp(detected_steps)
+        if not 0 <= detected_steps <= 1000000 or screenshot_date not in (None, local_day):
+            raise ValueError("Provide today's dated step screenshot and valid count.")
         with self.database.transaction() as connection:
             repo = Repository(connection)
-            user, season, _enrollment = self._active_context(repo, telegram_user_id, checked_in_at_utc)
+            user, season, _enrollment = self._open_context(
+                repo, telegram_user_id, checked_in_at_utc
+            )
+            tier_xp = max(
+                (xp for limit, xp in season["config"].step_tiers if detected_steps >= limit),
+                default=0,
+            )
             already_awarded = repo.xp_total_for_day_event(
                 user["id"], season["id"], local_day, "STEPS_TIER"
             )
@@ -262,6 +322,8 @@ class FoodLeagueService:
                 confidence=confidence,
                 verification_result=verification_result,
             )
+            if step["local_date"] != str(local_day) or step["detected_steps"] != detected_steps:
+                raise ValueError("This screenshot was already recorded.")
             xp = None
             if incremental_xp:
                 xp = repo.insert_xp_transaction(
@@ -285,133 +347,60 @@ class FoodLeagueService:
         with self.database.transaction() as connection:
             repo = Repository(connection)
             user, season, enrollment = self._active_context(repo, telegram_user_id, at_utc)
-            totals = repo.food_totals(user["id"], season["id"], local_day)
-            grade = self.nutrition.grade_day(
-                NutritionTotals(
-                    log_count=int(totals["log_count"]),
-                    calories=int(totals["calories"]),
-                    protein_g=float(totals["protein_g"]),
-                    carbs_g=float(totals["carbs_g"]),
-                    fat_g=float(totals["fat_g"]),
-                ),
-                calorie_target=int(enrollment["calorie_target"]),
-                protein_target=int(enrollment["protein_target"]),
+            u, s = user["id"], season["id"]
+            m, _state, target = settlement.project(repo, enrollment, local_day, season["config"])
+            args = (u, s, str(local_day))
+            events = dict(
+                connection.execute(
+                    "SELECT event_type,sum(xp_amount) FROM xp_transactions WHERE user_id=? AND season_id=? AND local_date=? GROUP BY event_type",
+                    args,
+                )
             )
-            xp_so_far = repo.xp_total_for_day(user["id"], season["id"], local_day)
-            rank = self.ranks.rank_for_lp(int(enrollment["season_lp"]))
+            steps = connection.execute(
+                "SELECT coalesce(max(detected_steps),0) FROM step_checkins WHERE user_id=? AND season_id=? AND local_date=?",
+                args,
+            ).fetchone()[0]
             return TodaySummary(
-                calories=int(totals["calories"]),
-                calorie_target=int(enrollment["calorie_target"]),
-                protein_g=float(totals["protein_g"]),
-                protein_target=int(enrollment["protein_target"]),
-                projected_grade=grade.grade,
-                projected_score=grade.score,
-                xp_so_far=xp_so_far,
-                rank=rank,
-                season_lp=int(enrollment["season_lp"]),
+                m["calories"],
+                target[0],
+                m["protein_g"],
+                target[1],
+                m["grade"],
+                m["adherence_score"],
+                sum(events.values()),
+                RankService(season["config"]).rank_for_lp(enrollment["season_lp"]),
+                enrollment["season_lp"],
+                m["total_lp"],
+                events,
+                steps,
+                enrollment["current_streak"],
+                settlement.previous(connection, u, s, local_day)["shields"],
             )
 
-    def finalize_day(
-        self,
-        telegram_user_id: int,
-        local_day: date,
-        now: datetime | None = None,
-    ) -> FinalizedMatch:
+    def finalize_day(self, telegram_user_id, local_day, now=None):
         now = now or utc_now()
-        with self.database.transaction() as connection:
-            repo = Repository(connection)
-            user, season, enrollment = self._active_context(repo, telegram_user_id, now)
-            existing = repo.get_daily_match(user["id"], season["id"], local_day)
-            if existing is not None:
-                return self._finalized_from_row(existing, int(enrollment["season_lp"]))
-
-            totals_row = repo.food_totals(user["id"], season["id"], local_day)
-            totals = NutritionTotals(
-                log_count=int(totals_row["log_count"]),
-                calories=int(totals_row["calories"]),
-                protein_g=float(totals_row["protein_g"]),
-                carbs_g=float(totals_row["carbs_g"]),
-                fat_g=float(totals_row["fat_g"]),
+        if local_day >= now.astimezone(self.community_timezone).date():
+            raise ValueError("Matches close at midnight.")
+        self.settle(now)
+        with self.database.transaction() as db:
+            row = db.execute(
+                """SELECT m.*,r.rank_name,r.division_lp,r.total_lp balance FROM daily_matches m
+            JOIN rank_history r USING(user_id,season_id,local_date) JOIN users u ON u.id=m.user_id
+            WHERE u.telegram_user_id=? AND m.local_date=?""",
+                (telegram_user_id, str(local_day)),
+            ).fetchone()
+            if not row:
+                raise LookupError("No match on that date")
+            return FinalizedMatch(
+                DailyGrade(row["grade"]),
+                row["daily_xp"],
+                row["base_lp"],
+                row["streak_bonus_lp"],
+                row["afk_penalty_lp"],
+                row["total_lp"],
+                row["streak_count"],
+                RankResult(row["rank_name"], row["division_lp"], row["balance"]),
             )
-            grade_result = self.nutrition.grade_day(
-                totals,
-                calorie_target=int(enrollment["calorie_target"]),
-                protein_target=int(enrollment["protein_target"]),
-            )
-            grade_xp = self.game_config.grade_xp[grade_result.grade]
-            if grade_xp:
-                xp = repo.insert_xp_transaction(
-                    user["id"],
-                    season["id"],
-                    local_day,
-                    f"DAILY_GRADE_{grade_result.grade.value}",
-                    grade_xp,
-                    f"daily-grade:{user['id']}:{season['id']}:{local_day.isoformat()}",
-                    now,
-                    metadata={"score": grade_result.score},
-                )
-                repo.add_lifetime_xp_once(xp["id"])
-
-            daily_xp = repo.xp_total_for_day(user["id"], season["id"], local_day)
-            base_lp = daily_xp // self.game_config.xp_per_lp
-            streak_count = self._next_streak(repo, user["id"], season["id"], local_day, grade_result.grade)
-            streak_bonus = self._streak_bonus(streak_count) if grade_result.grade != DailyGrade.AFK else 0
-            afk_penalty = self._afk_penalty(repo, user["id"], season["id"], local_day, grade_result.grade)
-            total_lp = base_lp + streak_bonus + afk_penalty
-
-            lp = repo.insert_lp_transaction(
-                user["id"],
-                season["id"],
-                local_day,
-                "DAILY_MATCH_FINALIZATION",
-                total_lp,
-                f"daily-lp:{user['id']}:{season['id']}:{local_day.isoformat()}",
-                now,
-                metadata={
-                    "daily_xp": daily_xp,
-                    "base_lp": base_lp,
-                    "streak_bonus_lp": streak_bonus,
-                    "afk_penalty_lp": afk_penalty,
-                },
-            )
-            match = repo.upsert_daily_match(
-                user_id=user["id"],
-                season_id=season["id"],
-                local_day=local_day,
-                grade=grade_result.grade,
-                complete_day=grade_result.complete_day,
-                calories=totals.calories,
-                protein_g=totals.protein_g,
-                adherence_score=grade_result.score,
-                daily_xp=daily_xp,
-                base_lp=base_lp,
-                streak_bonus_lp=streak_bonus,
-                afk_penalty_lp=afk_penalty,
-                total_lp=int(lp["lp_amount"]),
-                streak_count=streak_count,
-                now=now,
-            )
-            season_lp = repo.recompute_season_lp(user["id"], season["id"], self.game_config.min_season_lp)
-            repo.set_enrollment_progress(user["id"], season["id"], season_lp, streak_count, now)
-            rank = self.ranks.rank_for_lp(season_lp)
-            connection.execute(
-                """
-                INSERT INTO rank_history (
-                    user_id, season_id, local_date, rank_name, division_lp, total_lp, created_at_utc
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    user["id"],
-                    season["id"],
-                    local_day.isoformat(),
-                    rank.rank_name,
-                    rank.division_lp,
-                    rank.total_lp,
-                    utc_iso(now),
-                ),
-            )
-            return self._finalized_from_row(match, season_lp)
 
     def profile(self, telegram_user_id: int, now: datetime | None = None) -> dict[str, Any]:
         now = now or utc_now()
@@ -421,7 +410,7 @@ class FoodLeagueService:
             profile = connection.execute(
                 "SELECT * FROM player_profiles WHERE user_id = ?", (user["id"],)
             ).fetchone()
-            rank = self.ranks.rank_for_lp(int(enrollment["season_lp"]))
+            rank = RankService(season["config"]).rank_for_lp(int(enrollment["season_lp"]))
             return {
                 "user": user,
                 "season": season,
@@ -433,7 +422,7 @@ class FoodLeagueService:
     def _active_context(
         self, repo: Repository, telegram_user_id: int, at_utc: datetime
     ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
-        season = repo.get_or_create_default_season(at_utc)
+        season = self.season(repo, at_utc)
         user = self._get_user_by_telegram_id(repo, telegram_user_id)
         enrollment = repo.get_enrollment(user["id"], season["id"])
         if enrollment is None:
@@ -455,60 +444,55 @@ class FoodLeagueService:
             return registered
         return dict(row)
 
-    def _step_tier_xp(self, steps: int) -> int:
-        awarded = 0
-        for threshold, xp in self.game_config.step_tiers:
-            if steps >= threshold:
-                awarded = xp
-        return awarded
+    def _open_context(self, repo, telegram_user_id, at):
+        user, season, e = self._active_context(repo, telegram_user_id, at)
+        d = at.astimezone(self.community_timezone).date()
+        if repo.get_daily_match(user["id"], season["id"], d) or settlement.paused(
+            repo.connection, user["id"], d
+        ):
+            raise ValueError("Match closed or paused.")
+        return user, season, e
 
-    def _streak_bonus(self, streak_count: int) -> int:
-        bonus = 0
-        for threshold, lp in self.game_config.streak_lp_tiers:
-            if streak_count >= threshold:
-                bonus = lp
-        return bonus
+    def change_food(self, tg, meal, values=None, now=None):
+        now = now or utc_now()
+        d = now.astimezone(self.community_timezone).date()
+        with self.database.transaction() as db:
+            repo = Repository(db)
+            user, season, _ = self._open_context(repo, tg, now)
+            args = (user["id"], season["id"], str(d))
+            row = db.execute(
+                "SELECT * FROM food_logs WHERE user_id=? AND season_id=? AND local_date=? AND id=? AND deleted=0",
+                (*args, meal),
+            ).fetchone()
+            if not row:
+                raise ValueError("Select one of today's /meals.")
+            rewrite_food(db, row, values, now)
+            if not repo.food_totals(user["id"], season["id"], d)["log_count"]:
+                remove_xp(db, args, "FIRST_FOOD_LOG")
 
-    def _next_streak(
-        self,
-        repo: Repository,
-        user_id: int,
-        season_id: int,
-        local_day: date,
-        grade: DailyGrade,
-    ) -> int:
-        if grade == DailyGrade.AFK:
-            return 0
-        previous = repo.latest_match_before(user_id, season_id, local_day)
-        if previous is None:
-            return 1
-        previous_day = date.fromisoformat(previous["local_date"])
-        if previous_day != local_day - timedelta(days=1):
-            return 1
-        return int(previous["streak_count"]) + 1 if previous["grade"] != DailyGrade.AFK.value else 1
 
-    def _afk_penalty(
-        self,
-        repo: Repository,
-        user_id: int,
-        season_id: int,
-        local_day: date,
-        grade: DailyGrade,
-    ) -> int:
-        if grade != DailyGrade.AFK:
-            return 0
-        consecutive_before = repo.count_consecutive_afk_before(user_id, season_id, local_day)
-        return self.game_config.afk_penalty_lp if consecutive_before >= 1 else 0
+def validate_food(kcal, protein, carbs, fat):
+    if not 0 < kcal <= 100000 or not all(0 <= x <= 10000 for x in (protein, carbs, fat)):
+        raise ValueError("Enter positive calories and nonnegative macros.")
 
-    def _finalized_from_row(self, row: dict[str, Any], season_lp: int) -> FinalizedMatch:
-        rank = self.ranks.rank_for_lp(season_lp)
-        return FinalizedMatch(
-            grade=DailyGrade(row["grade"]),
-            daily_xp=int(row["daily_xp"]),
-            base_lp=int(row["base_lp"]),
-            streak_bonus_lp=int(row["streak_bonus_lp"]),
-            afk_penalty_lp=int(row["afk_penalty_lp"]),
-            total_lp=int(row["total_lp"]),
-            streak_count=int(row["streak_count"]),
-            rank=rank,
-        )
+
+def rewrite_food(db, row, values, now):
+    if values:
+        validate_food(*values)
+    original = [row[k] for k in ("calories", "protein_g", "carbs_g", "fat_g")]
+    audit = json.loads(row["audit_json"]) + [{"at": utc_iso(now), "before": original}]
+    db.execute(
+        """UPDATE food_logs SET calories=?,protein_g=?,carbs_g=?,fat_g=?,edited=1,deleted=?,updated_at_utc=?,audit_json=? WHERE id=?""",
+        (*(values or original), int(not values), utc_iso(now), json.dumps(audit), row["id"]),
+    )
+
+
+def remove_xp(db, args, pattern):
+    records = db.execute(
+        "DELETE FROM xp_transactions WHERE user_id=? AND season_id=? AND local_date=? AND event_type LIKE ? RETURNING xp_amount",
+        (*args, pattern),
+    ).fetchall()
+    db.execute(
+        "UPDATE player_profiles SET lifetime_xp=lifetime_xp-? WHERE user_id=?",
+        (sum(r[0] for r in records), args[0]),
+    )

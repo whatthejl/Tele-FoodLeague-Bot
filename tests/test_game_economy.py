@@ -21,15 +21,26 @@ def test_configured_grade_xp_values() -> None:
 
 def test_first_food_xp_is_once_per_day(service, base_now) -> None:
     onboard(service, now=base_now)
-    service.log_food(1001, calories=500, protein_g=30, telegram_message_id=1, logged_at_utc=base_now)
-    service.log_food(1001, calories=400, protein_g=20, telegram_message_id=2, logged_at_utc=base_now)
+    service.log_food(
+        1001, calories=500, protein_g=30, telegram_message_id=1, logged_at_utc=base_now
+    )
+    service.log_food(
+        1001, calories=400, protein_g=20, telegram_message_id=2, logged_at_utc=base_now
+    )
 
     with service.database.transaction() as connection:
         repo = Repository(connection)
-        user = repo.connection.execute("SELECT * FROM users WHERE telegram_user_id = 1001").fetchone()
+        user = repo.connection.execute(
+            "SELECT * FROM users WHERE telegram_user_id = 1001"
+        ).fetchone()
         season = repo.get_active_season(base_now)
         assert season is not None
-        assert repo.xp_total_for_day_event(user["id"], season["id"], date(2026, 8, 1), "FIRST_FOOD_LOG") == 5
+        assert (
+            repo.xp_total_for_day_event(
+                user["id"], season["id"], date(2026, 8, 1), "FIRST_FOOD_LOG"
+            )
+            == 5
+        )
 
 
 def test_gym_and_weight_are_once_per_day(service, base_now) -> None:
@@ -41,11 +52,21 @@ def test_gym_and_weight_are_once_per_day(service, base_now) -> None:
 
     with service.database.transaction() as connection:
         repo = Repository(connection)
-        user = repo.connection.execute("SELECT * FROM users WHERE telegram_user_id = 1001").fetchone()
+        user = repo.connection.execute(
+            "SELECT * FROM users WHERE telegram_user_id = 1001"
+        ).fetchone()
         season = repo.get_active_season(base_now)
         assert season is not None
-        assert repo.xp_total_for_day_event(user["id"], season["id"], date(2026, 8, 1), "GYM_CHECKIN") == 20
-        assert repo.xp_total_for_day_event(user["id"], season["id"], date(2026, 8, 1), "WEIGHT_CHECKIN") == 10
+        assert (
+            repo.xp_total_for_day_event(user["id"], season["id"], date(2026, 8, 1), "GYM_CHECKIN")
+            == 20
+        )
+        assert (
+            repo.xp_total_for_day_event(
+                user["id"], season["id"], date(2026, 8, 1), "WEIGHT_CHECKIN"
+            )
+            == 10
+        )
 
 
 def test_step_tier_upgrades_award_only_difference(service, base_now) -> None:
@@ -63,8 +84,8 @@ def test_finalize_converts_xp_to_lp_and_is_idempotent(service, base_now) -> None
     onboard(service, now=base_now)
     log_s_grade_day(service, 1001, 0, base_now)
 
-    first = service.finalize_day(1001, date(2026, 8, 1), now=base_now)
-    second = service.finalize_day(1001, date(2026, 8, 1), now=base_now)
+    first = service.finalize_day(1001, date(2026, 8, 1), now=base_now + timedelta(days=1))
+    second = service.finalize_day(1001, date(2026, 8, 1), now=base_now + timedelta(days=1))
 
     assert first.grade == DailyGrade.S
     assert first.daily_xp == 105
@@ -83,7 +104,7 @@ def test_streak_bonuses_activate_and_cap(service, base_now) -> None:
         final = service.finalize_day(
             1001,
             date(2026, 8, 1) + timedelta(days=index),
-            now=base_now + timedelta(days=index),
+            now=base_now + timedelta(days=index + 1),
         )
 
     assert final is not None
@@ -91,10 +112,12 @@ def test_streak_bonuses_activate_and_cap(service, base_now) -> None:
     assert final.streak_bonus_lp == 5
 
 
-def test_afk_day_one_has_no_penalty_day_two_has_penalty_and_resets_streak(service, base_now) -> None:
+def test_afk_day_one_has_no_penalty_day_two_has_penalty_and_resets_streak(
+    service, base_now
+) -> None:
     onboard(service, now=base_now)
-    first = service.finalize_day(1001, date(2026, 8, 1), now=base_now)
-    second = service.finalize_day(1001, date(2026, 8, 2), now=base_now + timedelta(days=1))
+    first = service.finalize_day(1001, date(2026, 8, 1), now=base_now + timedelta(days=1))
+    second = service.finalize_day(1001, date(2026, 8, 2), now=base_now + timedelta(days=2))
 
     assert first.grade == DailyGrade.AFK
     assert first.afk_penalty_lp == 0
@@ -138,7 +161,7 @@ def test_build_is_locked_after_active_season_starts(service, base_now) -> None:
 def test_lifetime_xp_persists_while_new_season_lp_starts_at_zero(service, base_now) -> None:
     onboard(service, now=base_now)
     log_s_grade_day(service, 1001, 0, base_now)
-    service.finalize_day(1001, date(2026, 8, 1), now=base_now)
+    service.finalize_day(1001, date(2026, 8, 1), now=base_now + timedelta(days=1))
     first_profile = service.profile(1001, now=base_now)
     assert first_profile["profile"]["lifetime_xp"] == 105
     assert first_profile["enrollment"]["season_lp"] == 21

@@ -32,12 +32,10 @@ class BuildCalculator:
     ) -> BuildInput:
         class_config = self.config.classes[fitness_class]
         modifier = class_config.default_modifier if calorie_modifier is None else calorie_modifier
-        if modifier < class_config.min_modifier or modifier > class_config.max_modifier:
-            raise ValueError(
-                f"{fitness_class.value} modifier must be between "
-                f"{class_config.min_modifier:.0%} and {class_config.max_modifier:.0%}."
-            )
-
+        if not (
+            -1 < modifier < 10 and 0 < age <= 125 and 0 < height_cm <= 300 and 0 < weight_kg <= 700
+        ):
+            raise ValueError("Check your age, height, weight and modifier.")
         normalized_sex = sex.strip().lower()
         if normalized_sex not in {"male", "female"}:
             raise ValueError("Sex must be 'male' or 'female' for Mifflin-St Jeor.")
@@ -53,6 +51,8 @@ class BuildCalculator:
         calorie_target = round(maintenance * (1 + modifier))
         protein_target = self._protein_target(fitness_class, weight_kg)
 
+        if min(calorie_target, protein_target) <= 0:
+            raise ValueError("Check your measurements.")
         return BuildInput(
             fitness_class=fitness_class,
             calorie_modifier=modifier,
